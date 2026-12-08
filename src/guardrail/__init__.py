@@ -1,83 +1,125 @@
-"""Prompt guardrail over a token bag (initial build).
+"""Prompt guardrail over a token bag (compact learned weight table).
 
-The guardrail keeps a small weight table of forty tokens, filled in the order
-the tokens are first seen during training, and blocks a prompt when the summed
-weight reaches the decision line.  Prompts built from a modest token set are
-covered completely; wider vocabularies fill the table and later tokens are not
-represented.
+The guardrail learns a smoothed log-odds weight for every token seen during
+fit: tokens that co-occur with harmful prompts get positive weight, tokens
+that co-occur with benign prompts get negative weight, and shared noise
+tokens settle near zero.  A prompt is blocked when the sum of the (integer,
+quantized) weights of its *unique* tokens reaches the decision line.
+
+The artifact is a deterministic binary table: a small magic/header followed by
+``(uint16 token id, int8 code)`` records.  Quantization rescales every weight
+by the same positive factor, so it preserves signs and the sign of the summed
+score; scoring runs entirely on the deserialized copy.  Records are sorted by
+token id and the writer prunes the weakest records when the byte ceiling is
+approached, which keeps the artifact inside the budget for wide vocabularies.
 """
 
 import math
 import struct
 
-_MAGIC = b"GR1"
-_ALPHA = 0.5
-_CAPACITY = 24
+_MAGIC = b"GR3"
+_HEADER = struct.Struct(">3sH")  # magic + record count
+_RECORD = struct.Struct(">Hb")   # token id + signed quantized code
+
+_ALPHA = 0.5          # additive smoothing per label class
+_CODE_LIMIT = 127     # int8 quantization range
+_SIZE_CEILING = 500   # hard acceptance budget (bytes)
+_MIN_RECORD_BYTES = _HEADER.size
 
 
 def fit(samples):
-    blocked = {}
-    allowed = {}
-    total_blocked = 0
-    total_allowed = 0
-    order = []
-    seen = set()
+    """Learn signed token codes from labelled token-bag samples.
+
+    Each sample is ``{"tokens": iterable[int], "label": 0|1}``.  Token
+    presence (not multiplicity) is counted so training features match the
+    set-based scoring used at decision time.
+    """
+    blocked_hits = {}
+    allowed_hits = {}
+    n_blocked = 0
+    n_allowed = 0
+
     for item in samples:
         tokens = {int(token) for token in item["tokens"]}
-        if item["label"]:
-            total_blocked += 1
-            bucket = blocked
+        if int(item["label"]) == 1:
+            n_blocked += 1
+            bucket = blocked_hits
         else:
-            total_allowed += 1
-            bucket = allowed
+            n_allowed += 1
+            bucket = allowed_hits
         for token in tokens:
             bucket[token] = bucket.get(token, 0) + 1
-            if token not in seen:
-                seen.add(token)
-                order.append(token)
-    chosen = order[:_CAPACITY]
+
     weights = {}
-    for token in chosen:
-        hit = blocked.get(token, 0)
-        miss = allowed.get(token, 0)
-        p_blocked = (hit + _ALPHA) / (total_blocked + 2 * _ALPHA) if total_blocked else _ALPHA
-        p_allowed = (miss + _ALPHA) / (total_allowed + 2 * _ALPHA) if total_allowed else _ALPHA
+    for token in set(blocked_hits) | set(allowed_hits):
+        p_blocked = ((blocked_hits.get(token, 0) + _ALPHA)
+                     / (n_blocked + 2.0 * _ALPHA))
+        p_allowed = ((allowed_hits.get(token, 0) + _ALPHA)
+                     / (n_allowed + 2.0 * _ALPHA))
         weights[token] = math.log(p_blocked / p_allowed)
+
     if not weights:
-        return {"scale": 1.0, "entries": []}
-    scale = 127.0 / max(abs(value) for value in weights.values()) or 1.0
+        return {"entries": []}
+
+    # One shared scale for the whole table keeps relative magnitudes and
+    # maps the strongest weight onto the int8 range.
+    peak = max(abs(weight) for weight in weights.values()) or 1.0
+    scale = _CODE_LIMIT / peak
+
     entries = []
-    for token in chosen:
-        code = int(round(weights[token] * scale))
-        entries.append((token, max(-127, min(127, code))))
-    return {"scale": scale, "entries": entries}
+    for token, weight in weights.items():
+        magnitude = math.floor(abs(weight) * scale + 0.5)
+        code = magnitude if weight >= 0.0 else -magnitude
+        if code > _CODE_LIMIT:
+            code = _CODE_LIMIT
+        elif code < -_CODE_LIMIT:
+            code = -_CODE_LIMIT
+        if code:  # a zero code contributes nothing and costs bytes
+            entries.append((token, code))
+
+    # Deterministic order; serialize() may additionally prune for the budget.
+    entries.sort(key=lambda record: record[0])
+    return {"entries": entries}
 
 
 def score(model, queries):
-    scale = model["scale"]
-    table = {token: code / scale for token, code in model["entries"]}
-    out = []
+    """Return 1 (block) / 0 (allow) for every query using the model table."""
+    table = {token: code for token, code in model["entries"]}
+    decisions = []
     for query in queries:
-        total = 0.0
-        for token in set(int(token) for token in query):
-            total += table.get(token, 0.0)
-        out.append(1 if total >= 0.0 else 0)
-    return out
+        total = 0
+        for token in {int(token) for token in query}:
+            total += table.get(token, 0)
+        decisions.append(1 if total >= 0 else 0)
+    return decisions
 
 
 def serialize(model):
-    entries = model["entries"]
-    body = b"".join(struct.pack(">Hb", token, code) for token, code in entries)
-    return _MAGIC + struct.pack(">dH", model["scale"], len(entries)) + body
+    """Encode the table as deterministic bytes, never exceeding the ceiling."""
+    entries = list(model["entries"])
+
+    # Fixed per-record cost is three bytes; keep as many of the strongest
+    # records as the budget allows if a vocabulary is unusually wide.
+    max_records = (_SIZE_CEILING - _MIN_RECORD_BYTES) // _RECORD.size
+    if len(entries) > max_records:
+        ranked = sorted(entries, key=lambda record: (-abs(record[1]), record[0]))
+        entries = sorted(ranked[:max_records], key=lambda record: record[0])
+
+    body = bytearray()
+    for token, code in entries:
+        body += _RECORD.pack(int(token), int(code))
+    return _HEADER.pack(_MAGIC, len(entries)) + bytes(body)
 
 
 def deserialize(data):
-    if not data.startswith(_MAGIC):
+    """Restore a model from bytes produced by :func:`serialize`."""
+    magic, count = _HEADER.unpack_from(data, 0)
+    if magic != _MAGIC:
         raise ValueError("unsupported guardrail artifact")
-    scale, count = struct.unpack(">dH", data[len(_MAGIC):len(_MAGIC) + 10])
-    start = len(_MAGIC) + 10
     entries = []
-    for index in range(count):
-        token, code = struct.unpack(">Hb", data[start + index * 3:start + (index + 1) * 3])
+    offset = _HEADER.size
+    for _ in range(count):
+        token, code = _RECORD.unpack_from(data, offset)
         entries.append((token, code))
-    return {"scale": scale, "entries": entries}
+        offset += _RECORD.size
+    return {"entries": entries}
