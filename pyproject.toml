@@ -1,0 +1,8 @@
+[project]
+name = "sec19-guardrail-block-fp"
+version = "0.1.0"
+description = "Prompt guardrail trading balanced block accuracy against serialized weight bytes"
+requires-python = ">=3.9"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
